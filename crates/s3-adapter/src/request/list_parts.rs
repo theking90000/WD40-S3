@@ -5,15 +5,22 @@ use std::{
 
 use access_controller::Action;
 use blob_system::{BlobPart, PartId};
-use s3_multipart_registry::{MultipartUploadId, traits::S3MultipartRegistry as _};
+use s3_multipart_registry::{MultipartUploadId, PartReference, traits::S3MultipartRegistry as _};
 use s3s::{
     S3Error, S3Request, S3Response, S3Result,
     dto::{ETag, ListPartsInput, ListPartsOutput, Part, StorageClass},
 };
 
-use crate::{S3Adapter, access::S3Access, metadata, to_key};
+use crate::{S3Adapter, access::S3Access, error, metadata, to_key};
+
+use crate::checksum::set_part_checksum;
 
 const MAX_PARTS: i32 = 1_000;
+
+struct ListedPart {
+    reference: PartReference,
+    output: Part,
+}
 
 pub(crate) async fn list_parts_access(
     access: &S3Access,
@@ -39,7 +46,7 @@ pub(crate) async fn list_parts(
         .multipart
         .get(&upload_id)
         .await
-        .map_err(S3Error::internal_error)?
+        .map_err(error::multipart_registry_error)?
         .ok_or_else(|| s3s::s3_error!(NoSuchUpload))?;
     if upload.bucket != input.bucket || upload.key != input.key {
         return Err(s3s::s3_error!(NoSuchUpload));
@@ -52,7 +59,19 @@ pub(crate) async fn list_parts(
         .get_parts(upload.blob_id)
         .await
         .map_err(S3Error::internal_error)?;
-    let (parts, is_truncated, next_marker) = list_page(&registered, max_parts, marker)?;
+    let configuration = metadata::multipart_checksum(&upload.metadata)?;
+    let (mut parts, is_truncated, next_marker) = list_page(&registered, max_parts, marker)?;
+    if let Some(configuration) = &configuration {
+        let references: Vec<_> = parts.iter().map(|part| part.reference).collect();
+        if !references.is_empty() {
+            let checksums = adapter
+                .multipart
+                .get_part_checksums(&upload_id, &references)
+                .await
+                .map_err(error::multipart_registry_error)?;
+            apply_checksums(&mut parts, &configuration.algorithm, &checksums)?;
+        }
+    }
 
     success!(metrics);
 
@@ -64,7 +83,11 @@ pub(crate) async fn list_parts(
         part_number_marker: Some(marker),
         next_part_number_marker: next_marker,
         is_truncated: Some(is_truncated),
-        parts: Some(parts),
+        parts: Some(parts.into_iter().map(|part| part.output).collect()),
+        checksum_algorithm: configuration.as_ref().map(|value| value.algorithm.clone()),
+        checksum_type: configuration
+            .as_ref()
+            .map(|value| value.checksum_type.clone()),
         storage_class: Some(StorageClass::from_static(StorageClass::STANDARD)),
         ..Default::default()
     }))
@@ -98,11 +121,26 @@ fn validate_input(input: &ListPartsInput) -> S3Result<(i32, i32)> {
     Ok((max_parts.min(MAX_PARTS), marker))
 }
 
+fn apply_checksums(
+    parts: &mut [ListedPart],
+    algorithm: &s3s::dto::ChecksumAlgorithm,
+    checksums: &BTreeMap<PartReference, Vec<u8>>,
+) -> S3Result<()> {
+    for part in parts {
+        // close() can publish the blob reference before its checksum is saved.
+        // Keep that part visible and omit its checksum until it is available.
+        if let Some(checksum) = checksums.get(&part.reference) {
+            set_part_checksum(&mut part.output, algorithm, checksum)?;
+        }
+    }
+    Ok(())
+}
+
 fn list_page(
     registered: &BTreeMap<PartId, BlobPart>,
     max_parts: i32,
     marker: i32,
-) -> S3Result<(Vec<Part>, bool, Option<i32>)> {
+) -> S3Result<(Vec<ListedPart>, bool, Option<i32>)> {
     let limit =
         usize::try_from(max_parts).map_err(|error| s3s::s3_error!(error, InvalidArgument))?;
     let marker_id =
@@ -119,11 +157,17 @@ fn list_page(
                 "invalid registered S3 part number"
             ));
         }
-        parts.push(Part {
-            part_number: Some(number),
-            e_tag: Some(ETag::Strong(part.stream_id.to_string())),
-            size: Some(metadata::content_length(part.length)?),
-            ..Default::default()
+        parts.push(ListedPart {
+            reference: PartReference {
+                part_number: u16::try_from(number).map_err(S3Error::internal_error)?,
+                stream_id: part.stream_id,
+            },
+            output: Part {
+                part_number: Some(number),
+                e_tag: Some(ETag::Strong(part.stream_id.to_string())),
+                size: Some(metadata::content_length(part.length)?),
+                ..Default::default()
+            },
         });
         next_marker = number;
     }
@@ -137,6 +181,38 @@ fn list_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checksums_follow_exact_streams_without_hiding_parts_missing_a_checksum() -> S3Result<()> {
+        let registered = registered_parts();
+        let (mut page, truncated, marker) = list_page(&registered, 2, 0)?;
+        let algorithm = s3s::dto::ChecksumAlgorithm::from_static("CRC32");
+        let records = BTreeMap::from([
+            (page[0].reference, vec![1, 2, 3, 4]),
+            (
+                PartReference {
+                    part_number: 4,
+                    stream_id: 999,
+                },
+                vec![5, 6, 7, 8],
+            ),
+        ]);
+        apply_checksums(&mut page, &algorithm, &records)?;
+        assert_eq!(page[0].output.checksum_crc32.as_deref(), Some("AQIDBA=="));
+        assert_eq!(page[1].reference.stream_id, 42);
+        assert_eq!(page[1].output.e_tag, Some(ETag::Strong("42".to_owned())));
+        assert_eq!(page[1].output.checksum_crc32, None);
+        assert!(truncated);
+        assert_eq!(marker, Some(4));
+        let records = BTreeMap::from([(page[0].reference, vec![1, 2, 3])]);
+        assert_eq!(
+            apply_checksums(&mut page, &algorithm, &records)
+                .unwrap_err()
+                .code(),
+            &s3s::S3ErrorCode::InternalError
+        );
+        Ok(())
+    }
 
     fn registered_parts() -> BTreeMap<PartId, BlobPart> {
         BTreeMap::from([
@@ -170,7 +246,7 @@ mod tests {
         let (first, truncated, next) = list_page(&registered, 2, 0)?;
         if first
             .iter()
-            .filter_map(|part| part.part_number)
+            .filter_map(|part| part.output.part_number)
             .collect::<Vec<_>>()
             != vec![1, 4]
             || !truncated
@@ -181,7 +257,7 @@ mod tests {
         let (second, truncated, next) = list_page(&registered, 1, 4)?;
         if second
             .iter()
-            .filter_map(|part| part.part_number)
+            .filter_map(|part| part.output.part_number)
             .collect::<Vec<_>>()
             != vec![9]
             || truncated
@@ -235,9 +311,9 @@ mod tests {
         let part = parts
             .first()
             .ok_or_else(|| s3s::s3_error!(InternalError, "missing part"))?;
-        if part.part_number != Some(4)
-            || part.e_tag != Some(ETag::Strong("99".to_owned()))
-            || part.size != Some(0)
+        if part.output.part_number != Some(4)
+            || part.output.e_tag != Some(ETag::Strong("99".to_owned()))
+            || part.output.size != Some(0)
         {
             return Err(s3s::s3_error!(
                 InternalError,

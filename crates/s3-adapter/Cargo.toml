@@ -44,3 +44,6 @@ webpki-roots = { version = "1", optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[dev-dependencies]
+s3s-sigv4 = "0.17"

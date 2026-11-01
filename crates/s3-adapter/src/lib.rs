@@ -6,6 +6,7 @@ pub mod auth;
 pub mod cli;
 
 mod body;
+mod checksum;
 mod error;
 mod metadata;
 #[cfg(feature = "metrics")]

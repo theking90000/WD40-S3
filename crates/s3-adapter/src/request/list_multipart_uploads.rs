@@ -8,7 +8,7 @@ use s3s::{
     },
 };
 
-use crate::{S3Adapter, access::S3Access, error};
+use crate::{S3Adapter, access::S3Access, error, metadata};
 
 use super::list_objects_v2::{ListPolicy, common_prefix, encode_value, list_policy};
 
@@ -96,12 +96,7 @@ pub(crate) async fn list_multipart_uploads(
             } else {
                 next_key_marker = Some(key.clone());
                 next_upload_id_marker = Some(record.upload_id.as_str().to_owned());
-                uploads.push(MultipartUpload {
-                    key: Some(encode_value(key.clone(), encode)),
-                    upload_id: Some(record.upload_id.as_str().to_owned()),
-                    storage_class: Some(StorageClass::from_static(StorageClass::STANDARD)),
-                    ..Default::default()
-                });
+                uploads.push(upload_entry(&record.upload_id, &record.upload, encode)?);
             }
             count = count
                 .checked_add(1)
@@ -138,6 +133,24 @@ pub(crate) async fn list_multipart_uploads(
         common_prefixes: Some(common_prefixes),
         ..Default::default()
     }))
+}
+
+fn upload_entry(
+    id: &MultipartUploadId,
+    upload: &s3_multipart_registry::MultipartUpload,
+    encode: bool,
+) -> S3Result<MultipartUpload> {
+    let configuration = metadata::multipart_checksum(&upload.metadata)?;
+    Ok(MultipartUpload {
+        key: Some(encode_value(upload.key.clone(), encode)),
+        upload_id: Some(id.as_str().to_owned()),
+        storage_class: Some(StorageClass::from_static(StorageClass::STANDARD)),
+        checksum_algorithm: configuration.as_ref().map(|value| value.algorithm.clone()),
+        checksum_type: configuration
+            .as_ref()
+            .map(|value| value.checksum_type.clone()),
+        ..Default::default()
+    })
 }
 
 fn validate_input(input: &ListMultipartUploadsInput) -> S3Result<(i32, bool)> {
@@ -229,6 +242,29 @@ fn visible_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_entries_report_configuration_and_preserve_legacy_uploads() -> S3Result<()> {
+        let id = MultipartUploadId::new("a".repeat(32)).unwrap();
+        let mut upload = s3_multipart_registry::MultipartUpload {
+            blob_id: 1,
+            bucket: "bucket".to_owned(),
+            key: "directory/key with space".to_owned(),
+            metadata: Default::default(),
+        };
+        let entry = upload_entry(&id, &upload, false)?;
+        assert_eq!(entry.checksum_algorithm, None);
+        assert_eq!(entry.checksum_type, None);
+        let algorithm = s3s::dto::ChecksumAlgorithm::from_static("CRC64NVME");
+        metadata::set_multipart_checksum(&mut upload.metadata, Some(&algorithm), None)?;
+        let entry = upload_entry(&id, &upload, true)?;
+        assert_eq!(entry.checksum_algorithm, Some(algorithm));
+        assert_eq!(entry.checksum_type.unwrap().as_str(), "FULL_OBJECT");
+        assert_eq!(entry.key.as_deref(), Some("directory%2Fkey%20with%20space"));
+        assert_eq!(entry.upload_id.as_deref(), Some(id.as_str()));
+        Ok(())
+    }
+
     use s3s::S3ErrorCode;
 
     fn input() -> ListMultipartUploadsInput {

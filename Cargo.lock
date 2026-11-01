@@ -3840,6 +3840,7 @@ dependencies = [
  "s3-credentials-registry",
  "s3-multipart-registry",
  "s3s",
+ "s3s-sigv4",
  "serde",
  "stream-registry",
  "sync_wrapper",
