@@ -11,6 +11,9 @@ use s3s::{
 const STORED_CREDENTIAL_KEY: &str = "wd40-credential-id";
 const MULTIPART_CHECKSUM_ALGORITHM_KEY: &str = "wd40-multipart-checksum-algorithm";
 const MULTIPART_CHECKSUM_TYPE_KEY: &str = "wd40-multipart-checksum-type";
+const OBJECT_CHECKSUM_ALGORITHM_KEY: &str = "wd40-checksum-algorithm";
+const OBJECT_CHECKSUM_TYPE_KEY: &str = "wd40-checksum-type";
+const OBJECT_CHECKSUM_VALUE_KEY: &str = "wd40-checksum-value";
 pub(crate) const UNAUTHENTICATED_CREDENTIAL: &str = "unauthenticated";
 
 pub(crate) fn is_reserved_key(key: &str) -> bool {
@@ -21,6 +24,9 @@ pub(crate) fn is_reserved_key(key: &str) -> bool {
         STORED_CREDENTIAL_KEY,
         MULTIPART_CHECKSUM_ALGORITHM_KEY,
         MULTIPART_CHECKSUM_TYPE_KEY,
+        OBJECT_CHECKSUM_ALGORITHM_KEY,
+        OBJECT_CHECKSUM_TYPE_KEY,
+        OBJECT_CHECKSUM_VALUE_KEY,
     ]
     .iter()
     .any(|reserved| key.eq_ignore_ascii_case(reserved))
@@ -140,6 +146,33 @@ pub(crate) fn strip_multipart_checksum(metadata: &mut Metadata) {
     });
 }
 
+/// The final value includes its part-count suffix for a composite checksum.
+pub(crate) fn set_object_checksum(
+    metadata: &mut Metadata,
+    configuration: &MultipartChecksum,
+    value: &str,
+) {
+    strip_object_checksum(metadata);
+    metadata.insert(
+        OBJECT_CHECKSUM_ALGORITHM_KEY.to_owned(),
+        configuration.algorithm.as_str().to_owned(),
+    );
+    metadata.insert(
+        OBJECT_CHECKSUM_TYPE_KEY.to_owned(),
+        configuration.checksum_type.as_str().to_owned(),
+    );
+    metadata.insert(OBJECT_CHECKSUM_VALUE_KEY.to_owned(), value.to_owned());
+}
+
+/// Internal checksum fields must never become user metadata headers.
+pub(crate) fn strip_object_checksum(metadata: &mut Metadata) {
+    metadata.retain(|key, _| {
+        !key.eq_ignore_ascii_case(OBJECT_CHECKSUM_ALGORITHM_KEY)
+            && !key.eq_ignore_ascii_case(OBJECT_CHECKSUM_TYPE_KEY)
+            && !key.eq_ignore_ascii_case(OBJECT_CHECKSUM_VALUE_KEY)
+    });
+}
+
 /// Persists attribution even when metrics collection is disabled.
 pub(crate) fn set_stored_credential(metadata: &mut Metadata, credential: Option<&str>) {
     strip_stored_credential(metadata);
@@ -216,6 +249,55 @@ pub(crate) fn etag_from_version(version_id: VersionId) -> ETag {
 mod tests {
     use super::*;
     use s3s::S3ErrorCode;
+
+    #[test]
+    fn completed_checksum_metadata_is_reserved_and_hidden_from_user_metadata() -> S3Result<()> {
+        let mut metadata = Metadata::from([
+            (
+                "content-type".to_owned(),
+                "application/octet-stream".to_owned(),
+            ),
+            ("checksum_algorithm".to_owned(), "user metadata".to_owned()),
+        ]);
+        let original = metadata.clone();
+        set_multipart_checksum(
+            &mut metadata,
+            Some(&ChecksumAlgorithm::from_static("CRC32")),
+            None,
+        )?;
+        let configuration = multipart_checksum(&metadata)?.unwrap();
+        set_object_checksum(&mut metadata, &configuration, "value-2");
+        strip_multipart_checksum(&mut metadata);
+        assert_eq!(multipart_checksum(&metadata)?, None);
+        assert_eq!(
+            metadata
+                .get(OBJECT_CHECKSUM_ALGORITHM_KEY)
+                .map(String::as_str),
+            Some("CRC32")
+        );
+        assert_eq!(
+            metadata.get(OBJECT_CHECKSUM_TYPE_KEY).map(String::as_str),
+            Some("COMPOSITE")
+        );
+        assert_eq!(
+            metadata.get(OBJECT_CHECKSUM_VALUE_KEY).map(String::as_str),
+            Some("value-2")
+        );
+        for key in [
+            OBJECT_CHECKSUM_ALGORITHM_KEY,
+            OBJECT_CHECKSUM_TYPE_KEY,
+            OBJECT_CHECKSUM_VALUE_KEY,
+        ] {
+            assert!(is_reserved_key(key));
+            let uppercase = key.to_ascii_uppercase();
+            assert!(is_reserved_key(&uppercase));
+            metadata.insert(uppercase, "old value".to_owned());
+        }
+        strip_object_checksum(&mut metadata);
+        strip_object_checksum(&mut metadata);
+        assert_eq!(metadata, original);
+        Ok(())
+    }
 
     #[test]
     fn multipart_checksum_algorithm_type_matrix_and_defaults() -> S3Result<()> {

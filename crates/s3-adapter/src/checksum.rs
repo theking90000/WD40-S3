@@ -4,7 +4,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use s3s::{
     S3Request, S3Result,
     checksum::ChecksumHasher,
-    dto::{Checksum, ChecksumAlgorithm, Part},
+    dto::{Checksum, ChecksumAlgorithm, ChecksumType, Part},
 };
 
 // Algorithm, HTTP header and decoded digest length. No per-checksum allocation.
@@ -305,9 +305,308 @@ pub(super) fn set_part_checksum(
     Ok(())
 }
 
+/// Decodes a client-supplied checksum. Stored values are validated separately.
+pub(crate) fn decode_checksum(value: &str, algorithm: &ChecksumAlgorithm) -> S3Result<Vec<u8>> {
+    let (_, _, length) = checksum_field(algorithm)?;
+    validate_digest(value, length)?;
+    STANDARD
+        .decode(value)
+        .map_err(|error| s3s::s3_error!(error, InvalidDigest))
+}
+
+pub(crate) fn checksum_output(algorithm: &ChecksumAlgorithm, value: &str) -> S3Result<Checksum> {
+    let mut checksum = Checksum::default();
+    let field = match algorithm.as_str() {
+        "CRC32" => &mut checksum.checksum_crc32,
+        "CRC32C" => &mut checksum.checksum_crc32c,
+        "CRC64NVME" => &mut checksum.checksum_crc64nvme,
+        "MD5" => &mut checksum.checksum_md5,
+        "SHA1" => &mut checksum.checksum_sha1,
+        "SHA256" => &mut checksum.checksum_sha256,
+        "SHA512" => &mut checksum.checksum_sha512,
+        "XXHASH64" => &mut checksum.checksum_xxhash64,
+        "XXHASH3" => &mut checksum.checksum_xxhash3,
+        "XXHASH128" => &mut checksum.checksum_xxhash128,
+        _ => {
+            return Err(s3s::s3_error!(
+                InternalError,
+                "invalid stored checksum algorithm"
+            ));
+        }
+    };
+    *field = Some(value.to_owned());
+    Ok(checksum)
+}
+
+/// Combines verified raw part checksums in their final order. No blob is read.
+pub(crate) fn complete_checksum<'a>(
+    configuration: &crate::metadata::MultipartChecksum,
+    parts: impl IntoIterator<Item = (&'a [u8], u64)>,
+) -> S3Result<String> {
+    let (_, _, length) = checksum_field(&configuration.algorithm)?;
+    let mut count = 0_usize;
+    match configuration.checksum_type.as_str() {
+        ChecksumType::COMPOSITE => {
+            if configuration.algorithm.as_str() == ChecksumAlgorithm::CRC64NVME {
+                return Err(s3s::s3_error!(
+                    InternalError,
+                    "CRC64NVME cannot use a composite checksum"
+                ));
+            }
+            let mut hasher = ChecksumHasher::default();
+            enable_checksum(&mut hasher, configuration.algorithm.as_str())?;
+            for (checksum, _) in parts {
+                if checksum.len() != length {
+                    return Err(s3s::s3_error!(
+                        InternalError,
+                        "invalid stored part checksum length"
+                    ));
+                }
+                count += 1;
+                hasher.update(checksum);
+            }
+            if !(1..=10_000).contains(&count) {
+                return Err(s3s::s3_error!(InternalError, "invalid checksum part count"));
+            }
+            let actual = hasher.finalize();
+            let (index, _, _) = checksum_field(&configuration.algorithm)?;
+            let value = calculated_checksums(&actual)[index].ok_or_else(|| {
+                s3s::s3_error!(InternalError, "missing computed composite checksum")
+            })?;
+            Ok(format!("{value}-{count}"))
+        }
+        ChecksumType::FULL_OBJECT => {
+            let algorithm = match configuration.algorithm.as_str() {
+                ChecksumAlgorithm::CRC32 => crc_fast::CrcAlgorithm::Crc32IsoHdlc,
+                ChecksumAlgorithm::CRC32C => crc_fast::CrcAlgorithm::Crc32Iscsi,
+                ChecksumAlgorithm::CRC64NVME => crc_fast::CrcAlgorithm::Crc64Nvme,
+                _ => {
+                    return Err(s3s::s3_error!(
+                        InternalError,
+                        "full-object multipart checksums require CRC"
+                    ));
+                }
+            };
+            let mut combined = None;
+            for (checksum, part_length) in parts {
+                if checksum.len() != length {
+                    return Err(s3s::s3_error!(
+                        InternalError,
+                        "invalid stored part checksum length"
+                    ));
+                }
+                let mut bytes = [0_u8; 8];
+                bytes[8 - length..].copy_from_slice(checksum);
+                let value = u64::from_be_bytes(bytes);
+                combined = Some(match combined {
+                    None => value,
+                    Some(previous) => {
+                        crc_fast::checksum_combine(algorithm, previous, value, part_length)
+                    }
+                });
+                count += 1;
+            }
+            if !(1..=10_000).contains(&count) {
+                return Err(s3s::s3_error!(InternalError, "invalid checksum part count"));
+            }
+            let bytes = combined
+                .ok_or_else(|| s3s::s3_error!(InternalError, "missing combined checksum"))?
+                .to_be_bytes();
+            Ok(STANDARD.encode(&bytes[8 - length..]))
+        }
+        _ => Err(s3s::s3_error!(
+            InternalError,
+            "invalid stored checksum type"
+        )),
+    }
+}
+
+/// Check an optional composite count suffix as well as the raw digest.
+/// Completion accepts the digest alone or the returned digest-count form.
+pub(crate) fn verify_complete_checksum(
+    expected: &str,
+    actual: &str,
+    configuration: &crate::metadata::MultipartChecksum,
+    part_count: usize,
+) -> S3Result<()> {
+    let expected = if configuration.checksum_type.as_str() == ChecksumType::COMPOSITE {
+        if let Some((digest, suffix)) = expected.rsplit_once('-') {
+            let count = suffix
+                .parse::<usize>()
+                .ok()
+                .filter(|count| (1..=10_000).contains(count))
+                .ok_or_else(|| {
+                    s3s::s3_error!(InvalidDigest, "invalid composite checksum part count")
+                })?;
+            if count != part_count {
+                return Err(s3s::s3_error!(
+                    BadDigest,
+                    "composite checksum part count mismatch"
+                ));
+            }
+            digest
+        } else {
+            expected
+        }
+    } else {
+        expected
+    };
+    let expected = decode_checksum(expected, &configuration.algorithm)?;
+    let digest = if configuration.checksum_type.as_str() == ChecksumType::COMPOSITE {
+        actual
+            .rsplit_once('-')
+            .map(|(digest, _)| digest)
+            .ok_or_else(|| s3s::s3_error!(InternalError, "missing computed composite part count"))?
+    } else {
+        actual
+    };
+    let actual = decode_checksum(digest, &configuration.algorithm)
+        .map_err(|error| s3s::s3_error!(error, InternalError, "invalid computed checksum"))?;
+    if expected != actual {
+        return Err(s3s::s3_error!(
+            BadDigest,
+            "checksum does not match multipart object"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn digest(name: &str, bytes: &[u8]) -> S3Result<Vec<u8>> {
+        let mut hasher = ChecksumHasher::default();
+        enable_checksum(&mut hasher, name)?;
+        hasher.update(bytes);
+        checksum_bytes(
+            &hasher.finalize(),
+            &ChecksumAlgorithm::from(name.to_owned()),
+        )
+    }
+
+    #[test]
+    fn combined_crcs_match_the_hash_of_the_complete_object() -> S3Result<()> {
+        let data = b"123456789abcdefghi";
+        for name in ["CRC32", "CRC32C", "CRC64NVME"] {
+            let configuration = crate::metadata::MultipartChecksum {
+                algorithm: ChecksumAlgorithm::from_static(name),
+                checksum_type: ChecksumType::from_static("FULL_OBJECT"),
+            };
+            // Include empty parts and unequal lengths, especially the final part.
+            for boundaries in [[0, 4], [1, 9], [8, 8], [9, data.len()], [0, 0]] {
+                let parts = [
+                    &data[..boundaries[0]],
+                    &data[boundaries[0]..boundaries[1]],
+                    &data[boundaries[1]..],
+                ];
+                let digests = parts
+                    .iter()
+                    .map(|part| digest(name, part))
+                    .collect::<S3Result<Vec<_>>>()?;
+                let combined = complete_checksum(
+                    &configuration,
+                    digests
+                        .iter()
+                        .zip(parts)
+                        .map(|(digest, part)| (digest.as_slice(), part.len() as u64)),
+                )?;
+                assert_eq!(
+                    combined,
+                    STANDARD.encode(digest(name, data)?),
+                    "{name} {boundaries:?}"
+                );
+            }
+            let empty = digest(name, b"")?;
+            assert_eq!(
+                complete_checksum(&configuration, [(empty.as_slice(), 0)])?,
+                STANDARD.encode(empty)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn composite_checksums_match_independent_hashlib_vectors() -> S3Result<()> {
+        // Python hashlib: H(H(b"abc") + H(b"defghij")), then Base64 and '-2'.
+        for (name, expected) in [
+            ("MD5", "WJXAFpLgTCO5BMH8dgq9sg==-2"),
+            ("SHA1", "G7nxweGZNLfJe1Gtseoo7PGyC+o=-2"),
+            ("SHA256", "6AOKemPf7p/GB5zLFHD62bA70EvElPOX8MGC7/59xTU=-2"),
+            (
+                "SHA512",
+                "kL1RidOZv3b+0LmZjti8ZlNvdTvlV/xPsR4Bh9TAoppU2dlUeLvDScA6csxU/tqd67ON1/vghJ/Nj2jW5cMpqA==-2",
+            ),
+        ] {
+            let configuration = crate::metadata::MultipartChecksum {
+                algorithm: ChecksumAlgorithm::from_static(name),
+                checksum_type: ChecksumType::from_static("COMPOSITE"),
+            };
+            let first = digest(name, b"abc")?;
+            let second = digest(name, b"defghij")?;
+            assert_eq!(
+                complete_checksum(
+                    &configuration,
+                    [(first.as_slice(), 3), (second.as_slice(), 7)]
+                )?,
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn completion_checks_digest_and_optional_composite_count() -> S3Result<()> {
+        use s3s::S3ErrorCode;
+        let mut configuration = crate::metadata::MultipartChecksum {
+            algorithm: ChecksumAlgorithm::from_static("CRC32"),
+            checksum_type: ChecksumType::from_static("COMPOSITE"),
+        };
+        let actual = "y/Q5Jg==-2";
+        for expected in [actual, "y/Q5Jg=="] {
+            verify_complete_checksum(expected, actual, &configuration, 2)?;
+        }
+        for (expected, code) in [
+            ("AAAAAA==-2", S3ErrorCode::BadDigest),
+            ("y/Q5Jg==-3", S3ErrorCode::BadDigest),
+            ("y/Q5Jg==-0", S3ErrorCode::InvalidDigest),
+            ("y/Q5Jg==-x", S3ErrorCode::InvalidDigest),
+            ("YQ==-2", S3ErrorCode::InvalidDigest),
+            ("not base64-2", S3ErrorCode::InvalidDigest),
+        ] {
+            assert_eq!(
+                verify_complete_checksum(expected, actual, &configuration, 2)
+                    .unwrap_err()
+                    .code(),
+                &code
+            );
+        }
+        configuration.checksum_type = ChecksumType::from_static("FULL_OBJECT");
+        verify_complete_checksum("y/Q5Jg==", "y/Q5Jg==", &configuration, 1)?;
+        assert_eq!(
+            verify_complete_checksum(actual, "y/Q5Jg==", &configuration, 1)
+                .unwrap_err()
+                .code(),
+            &S3ErrorCode::InvalidDigest
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn completion_rejects_invalid_stored_digest_lengths_and_empty_selections() {
+        for kind in ["COMPOSITE", "FULL_OBJECT"] {
+            let configuration = crate::metadata::MultipartChecksum {
+                algorithm: ChecksumAlgorithm::from_static("CRC32"),
+                checksum_type: ChecksumType::from_static(kind),
+            };
+            for parts in [vec![], vec![(&b"abc"[..], 3)]] {
+                assert_eq!(
+                    complete_checksum(&configuration, parts).unwrap_err().code(),
+                    &s3s::S3ErrorCode::InternalError
+                );
+            }
+        }
+    }
 
     #[test]
     fn crc_check_vectors_survive_raw_storage_and_listing_encoding() -> S3Result<()> {

@@ -30,8 +30,35 @@ persisting its checksum, including interrupted writes. Stored values with an
 incorrect length produce an internal error. `ListMultipartUploads` reports
 algorithm and type on individual upload entries.
 
-Final checksum calculation and validation in `CompleteMultipartUpload` remain
-to be implemented. The completion handler does not yet consume these records.
+`CompleteMultipartUpload` checks the selected parts' ETags, sizes and stored
+checksums before finalizing the blob. Composite uploads require consecutive
+part numbers starting at 1 and a matching checksum for each part in the request.
+The final checksum hashes the concatenated raw part digests and is returned as
+`Base64-N`, where N is the selected part count. Full-object uploads combine
+CRC32, CRC32C or CRC64NVME values using each part's length, without reading the
+object again. Per-part request checksums are optional for full-object uploads
+and are verified when supplied. Full-object and legacy uploads retain support
+for increasing, nonconsecutive part numbers.
 
-Tests cover checksum vectors, signed HTTP streaming trailers, configuration
-validation and checksum fields in listings.
+The final request checksum is optional and, when present, must match the
+calculated checksum. For composite requests, the adapter accepts either the
+Base64 digest alone or the `Base64-N` form; a supplied count must match. This
+input policy has not been checked against live S3. A different checksum type
+returns `BadDigest`. A missing stored checksum returns `InvalidPart` before
+finalization, including when a writer closed but checksum storage failed.
+
+After finalization, completion checks the selected stream references and each
+part's length again before publishing. A concurrent replacement can cause a
+rejection that leaves the blob finalized and the session present. Object
+publication and session cleanup use separate registries: a cleanup failure can
+occur after publication, and a retry can publish another object version.
+
+Completion removes the session's checksum configuration and stores the final
+algorithm, type and value in reserved object metadata. It returns the selected
+checksum and type in the completion response. `GetObject` and `HeadObject`
+strip those internal fields from user metadata; returning dedicated checksum
+headers in those operations remains a separate step.
+
+Tests cover checksum vectors and CRC combination, signed HTTP streaming
+trailers, configuration validation, completion validation and checksum fields
+in listings.

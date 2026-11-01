@@ -3828,6 +3828,7 @@ dependencies = [
  "blob-system",
  "bytes",
  "clap",
+ "crc-fast",
  "file-registry",
  "futures-util",
  "hyper",
