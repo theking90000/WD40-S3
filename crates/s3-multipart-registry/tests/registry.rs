@@ -227,3 +227,228 @@ fn corrupted_metadata_and_reverse_mapping_are_reported() -> TestResult {
         )
     })
 }
+
+fn part(part_number: u16, stream_id: u128) -> s3_multipart_registry::PartReference {
+    s3_multipart_registry::PartReference {
+        part_number,
+        stream_id,
+    }
+}
+
+#[test]
+fn checksums_keep_stream_versions_and_reject_conflicting_retries() -> TestResult {
+    block_on(async {
+        let database = database()?;
+        let registry = LocalRegistry::new(database.clone())?;
+        let id = registry.create(upload(40)).await?;
+        let other = registry.create(upload(41)).await?;
+        let first = part(1, 10);
+        let replacement = part(1, u128::MAX);
+        let missing = part(2, 10);
+        registry.save_part_checksum(&id, first, vec![1; 32]).await?;
+        registry.save_part_checksum(&id, first, vec![1; 32]).await?;
+        registry
+            .save_part_checksum(&id, replacement, vec![2; 32])
+            .await?;
+        registry
+            .save_part_checksum(&other, first, vec![3; 32])
+            .await?;
+        check(
+            matches!(registry.save_part_checksum(&id, first, vec![9; 32]).await,
+            Err(Error::ChecksumConflict(value)) if value == first),
+            "conflicting retry accepted",
+        )?;
+        check(
+            registry
+                .get_part_checksums(&id, &[first, replacement, missing])
+                .await?
+                == BTreeMap::from([(first, vec![1; 32]), (replacement, vec![2; 32])]),
+            "wrong stream checksum returned",
+        )?;
+        registry.remove(&id).await?;
+        registry.remove(&id).await?;
+        check(
+            matches!(registry.get_part_checksums(&id, &[first]).await,
+            Err(Error::UploadNotFound(value)) if value == id),
+            "removed session checksums returned",
+        )?;
+        check(
+            matches!(registry.save_part_checksum(&id, first, vec![1]).await,
+            Err(Error::UploadNotFound(value)) if value == id),
+            "late checksum insertion succeeded",
+        )?;
+        check(
+            registry.get_part_checksums(&other, &[first]).await?
+                == BTreeMap::from([(first, vec![3; 32])]),
+            "removal changed another session",
+        )?;
+        check(
+            database
+                .open_tree("s3-multipart-checksum-cleanup")?
+                .is_empty(),
+            "cleanup marker remained",
+        )?;
+        check(
+            database.open_tree("s3-multipart-checksums")?.len() == 1,
+            "removed checksums remained",
+        )
+    })
+}
+
+#[test]
+fn checksum_input_bounds_and_missing_records_are_explicit() -> TestResult {
+    block_on(async {
+        let registry = LocalRegistry::new(database()?)?;
+        let id = registry.create(upload(50)).await?;
+        for number in [0, 10_001, u16::MAX] {
+            check(
+                matches!(
+                    registry
+                        .save_part_checksum(&id, part(number, 1), vec![1])
+                        .await,
+                    Err(Error::InvalidPartNumber)
+                ),
+                "invalid part number accepted",
+            )?;
+        }
+        for checksum in [vec![], vec![0; 65]] {
+            check(
+                matches!(
+                    registry.save_part_checksum(&id, part(1, 1), checksum).await,
+                    Err(Error::InvalidChecksum)
+                ),
+                "invalid checksum accepted",
+            )?;
+        }
+        for parts in [vec![], vec![part(1, 1); 2], vec![part(1, 1); 10_001]] {
+            check(
+                matches!(
+                    registry.get_part_checksums(&id, &parts).await,
+                    Err(Error::InvalidChecksumBatch)
+                ),
+                "invalid checksum batch accepted",
+            )?;
+        }
+        check(
+            matches!(
+                registry.get_part_checksums(&id, &[part(0, 1)]).await,
+                Err(Error::InvalidPartNumber)
+            ),
+            "invalid lookup part accepted",
+        )?;
+        let parts: Vec<_> = (1..=10_000).map(|number| part(number, 1)).collect();
+        check(
+            registry.get_part_checksums(&id, &parts).await?.is_empty(),
+            "missing checksum invented",
+        )?;
+        for (reference, checksum) in [
+            (part(1, 1), vec![0]),
+            (part(10_000, u128::MAX), vec![255; 64]),
+        ] {
+            registry
+                .save_part_checksum(&id, reference, checksum.clone())
+                .await?;
+            check(
+                registry
+                    .get_part_checksums(&id, &[reference])
+                    .await?
+                    .get(&reference)
+                    == Some(&checksum),
+                "checksum boundary changed",
+            )?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn concurrent_checksum_writes_preserve_parts_and_report_one_conflict() -> TestResult {
+    let database = database()?;
+    let registry = LocalRegistry::new(database.clone())?;
+    let id = block_on(registry.create(upload(60)))?;
+    let barrier = Arc::new(Barrier::new(4));
+    let mut workers = Vec::new();
+    for (reference, checksum) in [
+        (part(1, 1), vec![1]),
+        (part(1, 1), vec![2]),
+        (part(1, 2), vec![3]),
+        (part(2, 3), vec![4]),
+    ] {
+        let registry = LocalRegistry::new(database.clone())?;
+        let id = id.clone();
+        let barrier = barrier.clone();
+        workers.push(std::thread::spawn(move || {
+            barrier.wait();
+            block_on(registry.save_part_checksum(&id, reference, checksum))
+        }));
+    }
+    let mut conflicts = 0;
+    for worker in workers {
+        match worker.join().map_err(|_| "checksum worker panicked")? {
+            Ok(()) => {}
+            Err(Error::ChecksumConflict(value)) if value == part(1, 1) => conflicts += 1,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    check(
+        conflicts == 1,
+        "concurrent conflicting writes did not have one winner",
+    )?;
+    let checksums =
+        block_on(registry.get_part_checksums(&id, &[part(1, 1), part(1, 2), part(2, 3)]))?;
+    check(
+        checksums.len() == 3
+            && checksums.get(&part(1, 2)) == Some(&vec![3])
+            && checksums.get(&part(2, 3)) == Some(&vec![4]),
+        "concurrent write lost another part",
+    )
+}
+
+#[test]
+fn concurrent_removal_never_leaves_late_checksums() -> TestResult {
+    let database = database()?;
+    let registry = LocalRegistry::new(database.clone())?;
+    for iteration in 0..16 {
+        let id = block_on(registry.create(upload(100 + iteration)))?;
+        let barrier = Arc::new(Barrier::new(3));
+        let writer = LocalRegistry::new(database.clone())?;
+        let remover = LocalRegistry::new(database.clone())?;
+        let second_remover = LocalRegistry::new(database.clone())?;
+        let write_id = id.clone();
+        let write_barrier = barrier.clone();
+        let writer = std::thread::spawn(move || {
+            write_barrier.wait();
+            block_on(writer.save_part_checksum(&write_id, part(1, 1), vec![1; 32]))
+        });
+        let remove_id = id.clone();
+        let remove_barrier = barrier.clone();
+        let remover = std::thread::spawn(move || {
+            remove_barrier.wait();
+            block_on(remover.remove(&remove_id))
+        });
+        barrier.wait();
+        block_on(second_remover.remove(&id))?;
+        match writer.join().map_err(|_| "checksum writer panicked")? {
+            Ok(()) | Err(Error::UploadNotFound(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+        remover.join().map_err(|_| "checksum remover panicked")??;
+        check(
+            matches!(
+                block_on(registry.get_part_checksums(&id, &[part(1, 1)])),
+                Err(Error::UploadNotFound(_))
+            ),
+            "removed session remained readable",
+        )?;
+    }
+    check(
+        database.open_tree("s3-multipart-checksums")?.is_empty(),
+        "late checksum survived removal",
+    )?;
+    check(
+        database
+            .open_tree("s3-multipart-checksum-cleanup")?
+            .is_empty(),
+        "concurrent cleanup marker remained",
+    )
+}

@@ -4,8 +4,8 @@ use std::{collections::BTreeMap, time::Duration};
 
 use prost::Message;
 use s3_multipart_registry::{
-    Error, GrpcService, LocalRegistry, MultipartUpload, MultipartUploadId, RemoteRegistry,
-    S3MultipartRegistry,
+    Error, GrpcService, LocalRegistry, MultipartUpload, MultipartUploadId, PartReference,
+    RemoteRegistry, S3MultipartRegistry,
     grpc::{MAX_MESSAGE_SIZE, proto},
     traits::S3MultipartRegistry as _,
 };
@@ -129,8 +129,73 @@ async fn exercise(registry: &S3MultipartRegistry) -> TestResult {
         registry.get(&id).await? == Some(original.clone()),
         "duplicate changed session",
     )?;
+    let first = PartReference {
+        part_number: 1,
+        stream_id: u128::MAX,
+    };
+    let replacement = PartReference {
+        part_number: 1,
+        stream_id: 2,
+    };
+    let missing = PartReference {
+        part_number: 2,
+        stream_id: 3,
+    };
+    registry.save_part_checksum(&id, first, vec![1; 64]).await?;
+    registry.save_part_checksum(&id, first, vec![1; 64]).await?;
+    registry
+        .save_part_checksum(&id, replacement, vec![2; 32])
+        .await?;
+    check(
+        matches!(registry.save_part_checksum(&id, first, vec![3; 64]).await,
+        Err(Error::ChecksumConflict(part)) if part == first),
+        "checksum conflict lost across transport",
+    )?;
+    check(
+        registry
+            .get_part_checksums(&id, &[first, replacement, missing])
+            .await?
+            == BTreeMap::from([(first, vec![1; 64]), (replacement, vec![2; 32])]),
+        "transport changed checksums",
+    )?;
+    let parts: Vec<_> = (1..=10_000)
+        .map(|part_number| PartReference {
+            part_number,
+            stream_id: u128::MAX,
+        })
+        .collect();
+    check(
+        registry.get_part_checksums(&id, &parts).await? == BTreeMap::from([(first, vec![1; 64])]),
+        "maximum checksum lookup changed records",
+    )?;
+    for parts in [vec![], vec![first, first]] {
+        check(
+            matches!(
+                registry.get_part_checksums(&id, &parts).await,
+                Err(Error::InvalidChecksumBatch)
+            ),
+            "batch validation differs across transport",
+        )?;
+    }
+    check(
+        matches!(
+            registry.save_part_checksum(&id, first, vec![]).await,
+            Err(Error::InvalidChecksum)
+        ),
+        "checksum validation differs across transport",
+    )?;
     registry.remove(&id).await?;
     registry.remove(&id).await?;
+    check(
+        matches!(registry.save_part_checksum(&id, first, vec![1]).await,
+        Err(Error::UploadNotFound(value)) if value == id),
+        "missing upload error lost across transport",
+    )?;
+    check(
+        matches!(registry.get_part_checksums(&id, &[first]).await,
+        Err(Error::UploadNotFound(value)) if value == id),
+        "removed checksum lookup succeeded",
+    )?;
     check(
         registry.get(&id).await?.is_none(),
         "removed upload returned",
@@ -334,5 +399,100 @@ async fn cli_remote_selection_does_not_open_local_path() -> TestResult {
     )?;
     exercise(&registry).await?;
     check(!path.exists(), "remote CLI selection opened local database")?;
+    server.stop().await
+}
+
+#[tokio::test]
+async fn malformed_checksum_requests_are_rejected_before_storage() -> TestResult {
+    let database = database()?;
+    let local = S3MultipartRegistry::Local(LocalRegistry::new(database.clone())?);
+    let id = local.create(upload(70)).await?;
+    let mut server = TestServer::start(local.clone()).await?;
+    let mut client = proto::s3_multipart_registry_client::S3MultipartRegistryClient::new(
+        server.endpoint.clone().connect().await?,
+    );
+    let valid = proto::PartReference {
+        part_number: 1,
+        stream_id: 1_u128.to_be_bytes().to_vec(),
+    };
+    for reference in [
+        None,
+        Some(proto::PartReference {
+            part_number: 0,
+            ..valid.clone()
+        }),
+        Some(proto::PartReference {
+            part_number: 10_001,
+            ..valid.clone()
+        }),
+        Some(proto::PartReference {
+            part_number: u32::MAX,
+            ..valid.clone()
+        }),
+        Some(proto::PartReference {
+            stream_id: vec![0; 15],
+            ..valid.clone()
+        }),
+        Some(proto::PartReference {
+            stream_id: vec![0; 17],
+            ..valid.clone()
+        }),
+    ] {
+        let status = client
+            .save_part_checksum(proto::SavePartChecksumRequest {
+                upload_id: id.as_str().to_owned(),
+                part: reference,
+                checksum: vec![1; 32],
+            })
+            .await
+            .err()
+            .ok_or("invalid checksum reference accepted")?;
+        check(
+            status.code() == Code::InvalidArgument,
+            "invalid reference status changed",
+        )?;
+    }
+    for checksum in [vec![], vec![0; 65]] {
+        let status = client
+            .save_part_checksum(proto::SavePartChecksumRequest {
+                upload_id: id.as_str().to_owned(),
+                part: Some(valid.clone()),
+                checksum,
+            })
+            .await
+            .err()
+            .ok_or("invalid checksum length accepted")?;
+        check(
+            status.code() == Code::InvalidArgument,
+            "invalid checksum status changed",
+        )?;
+        let details = proto::RegistryError::decode(status.details())?;
+        check(
+            details.kind == proto::registry_error::Kind::InvalidChecksum as i32,
+            "checksum error details missing",
+        )?;
+    }
+    for parts in [vec![], vec![valid.clone(); 2], vec![valid; 10_001]] {
+        let status = client
+            .get_part_checksums(proto::GetPartChecksumsRequest {
+                upload_id: id.as_str().to_owned(),
+                parts,
+            })
+            .await
+            .err()
+            .ok_or("invalid checksum batch accepted")?;
+        check(
+            status.code() == Code::InvalidArgument,
+            "invalid batch status changed",
+        )?;
+    }
+    check(
+        database.open_tree("s3-multipart-checksums")?.is_empty(),
+        "malformed request stored checksum",
+    )?;
+    check(
+        local.get(&id).await? == Some(upload(70)),
+        "malformed request changed session",
+    )?;
     server.stop().await
 }

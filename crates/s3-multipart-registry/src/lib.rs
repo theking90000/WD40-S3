@@ -10,7 +10,7 @@ pub mod local;
 pub mod remote;
 pub mod traits;
 
-pub use blob_registry::BlobId;
+pub use blob_registry::{BlobId, StreamId};
 pub use error::Error;
 pub use error::Error as RegistryError;
 #[cfg(feature = "grpc-server")]
@@ -18,7 +18,10 @@ pub use grpc::GrpcService;
 pub use local::LocalRegistry;
 #[cfg(feature = "grpc-client")]
 pub use remote::RemoteRegistry;
-pub use traits::{Cursor, MultipartUpload, MultipartUploadId, PageResult, UploadRecord};
+pub use traits::{
+    Cursor, MAX_CHECKSUM_BATCH_SIZE, MAX_CHECKSUM_SIZE, MultipartUpload, MultipartUploadId,
+    PageResult, PartReference, UploadRecord,
+};
 
 #[derive(Clone)]
 pub enum S3MultipartRegistry {
@@ -41,6 +44,39 @@ impl traits::S3MultipartRegistry for S3MultipartRegistry {
             Self::Local(registry) => traits::S3MultipartRegistry::get(registry, id).await,
             #[cfg(feature = "grpc-client")]
             Self::Remote(registry) => traits::S3MultipartRegistry::get(registry, id).await,
+        }
+    }
+
+    async fn save_part_checksum(
+        &self,
+        id: &MultipartUploadId,
+        part: PartReference,
+        checksum: Vec<u8>,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Local(registry) => {
+                traits::S3MultipartRegistry::save_part_checksum(registry, id, part, checksum).await
+            }
+            #[cfg(feature = "grpc-client")]
+            Self::Remote(registry) => {
+                traits::S3MultipartRegistry::save_part_checksum(registry, id, part, checksum).await
+            }
+        }
+    }
+
+    async fn get_part_checksums(
+        &self,
+        id: &MultipartUploadId,
+        parts: &[PartReference],
+    ) -> Result<std::collections::BTreeMap<PartReference, Vec<u8>>, Error> {
+        match self {
+            Self::Local(registry) => {
+                traits::S3MultipartRegistry::get_part_checksums(registry, id, parts).await
+            }
+            #[cfg(feature = "grpc-client")]
+            Self::Remote(registry) => {
+                traits::S3MultipartRegistry::get_part_checksums(registry, id, parts).await
+            }
         }
     }
 

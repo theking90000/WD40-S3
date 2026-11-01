@@ -2,7 +2,7 @@ use std::{error::Error as StdError, fmt};
 
 use sled::transaction::{ConflictableTransactionError, TransactionError};
 
-use crate::BlobId;
+use crate::{BlobId, MultipartUploadId, PartReference};
 
 #[derive(Debug)]
 pub enum Error {
@@ -20,6 +20,11 @@ pub enum Error {
     InvalidPrefix,
     InvalidCursor,
     InvalidLimit,
+    InvalidPartNumber,
+    InvalidChecksum,
+    InvalidChecksumBatch,
+    UploadNotFound(MultipartUploadId),
+    ChecksumConflict(PartReference),
     BlobAlreadyExists(BlobId),
     CorruptState(&'static str),
 }
@@ -45,6 +50,19 @@ impl fmt::Display for Error {
             Self::InvalidPrefix => f.write_str("invalid listing prefix"),
             Self::InvalidCursor => f.write_str("invalid listing cursor"),
             Self::InvalidLimit => f.write_str("listing limit must be between 1 and 1,000"),
+            Self::InvalidPartNumber => f.write_str("part number must be between 1 and 10,000"),
+            Self::InvalidChecksum => f.write_str("checksum must contain between 1 and 64 bytes"),
+            Self::InvalidChecksumBatch => {
+                f.write_str("checksum batch must contain 1 to 10,000 distinct part references")
+            }
+            Self::UploadNotFound(id) => {
+                write!(f, "multipart upload {} does not exist", id.as_str())
+            }
+            Self::ChecksumConflict(part) => write!(
+                f,
+                "checksum already differs for part {} stream {}",
+                part.part_number, part.stream_id
+            ),
             Self::BlobAlreadyExists(id) => write!(f, "blob {id} already has a multipart upload"),
             Self::CorruptState(reason) => write!(f, "corrupt multipart registry state: {reason}"),
         }

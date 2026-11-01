@@ -1,8 +1,52 @@
-use std::{collections::BTreeMap, future::Future, str::FromStr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    str::FromStr,
+};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BlobId, Error};
+use crate::{BlobId, Error, StreamId};
+
+pub const MAX_CHECKSUM_BATCH_SIZE: usize = 10_000;
+pub const MAX_CHECKSUM_SIZE: usize = 64;
+
+/// Identifies one version of an S3 part, independently of later replacements.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub struct PartReference {
+    pub part_number: u16,
+    pub stream_id: StreamId,
+}
+
+pub(crate) fn validate_part(part: &PartReference) -> Result<(), Error> {
+    if !(1..=10_000).contains(&part.part_number) {
+        return Err(Error::InvalidPartNumber);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_checksum(checksum: &[u8]) -> Result<(), Error> {
+    if checksum.is_empty() || checksum.len() > MAX_CHECKSUM_SIZE {
+        return Err(Error::InvalidChecksum);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_checksum_parts(
+    parts: &[PartReference],
+) -> Result<BTreeSet<PartReference>, Error> {
+    if parts.is_empty() || parts.len() > MAX_CHECKSUM_BATCH_SIZE {
+        return Err(Error::InvalidChecksumBatch);
+    }
+    let mut unique = BTreeSet::new();
+    for part in parts {
+        validate_part(part)?;
+        if !unique.insert(*part) {
+            return Err(Error::InvalidChecksumBatch);
+        }
+    }
+    Ok(unique)
+}
 
 /// An opaque identifier containing exactly 32 lowercase hexadecimal ASCII characters.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -112,6 +156,25 @@ pub trait S3MultipartRegistry {
         id: &MultipartUploadId,
     ) -> impl Future<Output = Result<Option<MultipartUpload>, Error>> + Send;
 
+    /// Durably records raw checksum bytes for an existing session and stream.
+    /// Identical retries succeed; a different value for the same reference
+    /// returns ChecksumConflict. The adapter validates the algorithm and content.
+    fn save_part_checksum(
+        &self,
+        id: &MultipartUploadId,
+        part: PartReference,
+        checksum: Vec<u8>,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// Reads a snapshot for 1..=10,000 distinct references. Missing checksums
+    /// are omitted; an absent session returns UploadNotFound, even after removal.
+    /// The snapshot reserves neither the session nor its blob references.
+    fn get_part_checksums(
+        &self,
+        id: &MultipartUploadId,
+        parts: &[PartReference],
+    ) -> impl Future<Output = Result<BTreeMap<PartReference, Vec<u8>>, Error>> + Send;
+
     /// Lists sessions in one bucket whose keys start with prefix.
     /// The cursor is an exclusive key/ID bound, or a key-only bound, and must
     /// match the bucket and prefix. Limits range from 1 to 1,000, default 1,000.
@@ -124,7 +187,8 @@ pub trait S3MultipartRegistry {
         limit: Option<usize>,
     ) -> impl Future<Output = Result<PageResult, Error>> + Send;
 
-    /// Durably removes the session and reverse mapping, without touching the blob.
-    /// Removing an absent session succeeds.
+    /// Durably removes the session, reverse mapping and checksums, without
+    /// touching the blob. Removing an absent session succeeds. Interrupted
+    /// checksum cleanup is resumed on retry or when opening the local registry.
     fn remove(&self, id: &MultipartUploadId) -> impl Future<Output = Result<(), Error>> + Send;
 }

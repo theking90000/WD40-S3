@@ -1,10 +1,15 @@
 //! Connected gRPC client. Failed operations are not replayed.
+use std::collections::{BTreeMap, BTreeSet};
+
 use tonic::{Status, transport::Endpoint};
 
 use crate::{
-    Cursor, Error, MultipartUpload, MultipartUploadId, PageResult, UploadRecord,
+    Cursor, Error, MultipartUpload, MultipartUploadId, PageResult, PartReference, UploadRecord,
     grpc::{self, proto},
-    traits::{S3MultipartRegistry, validate_listing},
+    traits::{
+        S3MultipartRegistry, validate_checksum, validate_checksum_parts, validate_listing,
+        validate_part,
+    },
 };
 
 /// Clones share an HTTP/2 channel without an application mutex.
@@ -119,6 +124,45 @@ impl S3MultipartRegistry for RemoteRegistry {
         })
     }
 
+    async fn save_part_checksum(
+        &self,
+        id: &MultipartUploadId,
+        part: PartReference,
+        checksum: Vec<u8>,
+    ) -> Result<(), Error> {
+        validate_part(&part)?;
+        validate_checksum(&checksum)?;
+        self.client
+            .clone()
+            .save_part_checksum(proto::SavePartChecksumRequest {
+                upload_id: id.as_str().to_owned(),
+                part: Some(grpc::encode_part(part)),
+                checksum,
+            })
+            .await
+            .map_err(grpc::from_status)?;
+        Ok(())
+    }
+
+    async fn get_part_checksums(
+        &self,
+        id: &MultipartUploadId,
+        parts: &[PartReference],
+    ) -> Result<BTreeMap<PartReference, Vec<u8>>, Error> {
+        let requested = validate_checksum_parts(parts)?;
+        let response = self
+            .client
+            .clone()
+            .get_part_checksums(proto::GetPartChecksumsRequest {
+                upload_id: id.as_str().to_owned(),
+                parts: parts.iter().copied().map(grpc::encode_part).collect(),
+            })
+            .await
+            .map_err(grpc::from_status)?
+            .into_inner();
+        decode_checksums(&requested, response)
+    }
+
     async fn remove(&self, id: &MultipartUploadId) -> Result<(), Error> {
         self.client
             .clone()
@@ -128,5 +172,113 @@ impl S3MultipartRegistry for RemoteRegistry {
             .await
             .map_err(grpc::from_status)?;
         Ok(())
+    }
+}
+
+fn decode_checksums(
+    requested: &BTreeSet<PartReference>,
+    response: proto::GetPartChecksumsResponse,
+) -> Result<BTreeMap<PartReference, Vec<u8>>, Error> {
+    if response.checksums.len() > requested.len() {
+        return Err(Error::Rpc(Status::data_loss("too many checksums returned")));
+    }
+    let mut result = BTreeMap::new();
+    for record in response.checksums {
+        let part = record
+            .part
+            .ok_or_else(|| Error::Rpc(Status::data_loss("missing checksum reference")))?;
+        let part = grpc::decode_part(part)
+            .map_err(|error| Error::Rpc(Status::data_loss(error.message())))?;
+        validate_checksum(&record.checksum)
+            .map_err(|error| Error::Rpc(Status::data_loss(error.to_string())))?;
+        if !requested.contains(&part) || result.insert(part, record.checksum).is_some() {
+            return Err(Error::Rpc(Status::data_loss(
+                "unexpected or duplicate checksum reference",
+            )));
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tonic::Code;
+
+    #[test]
+    fn malformed_checksum_responses_are_data_loss_errors() {
+        let first = PartReference {
+            part_number: 1,
+            stream_id: 1,
+        };
+        let second = PartReference {
+            part_number: 2,
+            stream_id: 2,
+        };
+        let requested = BTreeSet::from([first, second]);
+        let valid = proto::PartChecksum {
+            part: Some(grpc::encode_part(first)),
+            checksum: vec![1; 32],
+        };
+        for checksums in [
+            vec![proto::PartChecksum {
+                part: None,
+                ..valid.clone()
+            }],
+            vec![proto::PartChecksum {
+                part: Some(proto::PartReference {
+                    part_number: 0,
+                    stream_id: vec![0; 16],
+                }),
+                ..valid.clone()
+            }],
+            vec![proto::PartChecksum {
+                part: Some(proto::PartReference {
+                    part_number: 1,
+                    stream_id: vec![0; 15],
+                }),
+                ..valid.clone()
+            }],
+            vec![proto::PartChecksum {
+                checksum: vec![],
+                ..valid.clone()
+            }],
+            vec![proto::PartChecksum {
+                checksum: vec![1; 65],
+                ..valid.clone()
+            }],
+            vec![proto::PartChecksum {
+                part: Some(grpc::encode_part(PartReference {
+                    part_number: 3,
+                    stream_id: 3,
+                })),
+                ..valid.clone()
+            }],
+            vec![valid.clone(), valid.clone()],
+            vec![valid.clone(); 3],
+        ] {
+            assert!(
+                matches!(decode_checksums(&requested, proto::GetPartChecksumsResponse { checksums }),
+                Err(Error::Rpc(status)) if status.code() == Code::DataLoss)
+            );
+        }
+        assert_eq!(
+            decode_checksums(
+                &requested,
+                proto::GetPartChecksumsResponse {
+                    checksums: vec![valid]
+                }
+            )
+            .unwrap(),
+            BTreeMap::from([(first, vec![1; 32])])
+        );
+        assert!(
+            decode_checksums(
+                &requested,
+                proto::GetPartChecksumsResponse { checksums: vec![] }
+            )
+            .unwrap()
+            .is_empty()
+        );
     }
 }
