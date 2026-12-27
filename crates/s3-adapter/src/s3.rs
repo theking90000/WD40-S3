@@ -64,5 +64,6 @@ s3_handlers! {
     bucket list_objects_v2(ListObjectsV2Input, ListObjectsV2Output);
     object list_parts(ListPartsInput, ListPartsOutput);
     object get_object(GetObjectInput, GetObjectOutput);
+    bucket head_bucket(HeadBucketInput, HeadBucketOutput);
     object head_object(HeadObjectInput, HeadObjectOutput);
 }

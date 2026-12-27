@@ -3843,6 +3843,7 @@ dependencies = [
  "s3s",
  "s3s-sigv4",
  "serde",
+ "sled",
  "stream-registry",
  "sync_wrapper",
  "tokio",

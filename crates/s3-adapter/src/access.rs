@@ -7,8 +7,8 @@ use s3s::{
     dto::{
         AbortMultipartUploadInput, CompleteMultipartUploadInput, CopyObjectInput,
         CreateMultipartUploadInput, DeleteObjectInput, DeleteObjectsInput, GetObjectInput,
-        HeadObjectInput, ListBucketsInput, ListMultipartUploadsInput, ListObjectsInput,
-        ListObjectsV2Input, ListPartsInput, PutObjectInput, UploadPartInput,
+        HeadBucketInput, HeadObjectInput, ListBucketsInput, ListMultipartUploadsInput,
+        ListObjectsInput, ListObjectsV2Input, ListPartsInput, PutObjectInput, UploadPartInput,
     },
 };
 
@@ -126,6 +126,10 @@ impl s3s::access::S3Access for S3Access {
 
     async fn get_object(&self, req: &mut S3Request<GetObjectInput>) -> S3Result<()> {
         request::get_object::get_object_access(self, req).await
+    }
+
+    async fn head_bucket(&self, req: &mut S3Request<HeadBucketInput>) -> S3Result<()> {
+        request::head_bucket::head_bucket_access(self, req).await
     }
 
     async fn head_object(&self, req: &mut S3Request<HeadObjectInput>) -> S3Result<()> {
