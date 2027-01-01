@@ -96,7 +96,6 @@ pub(crate) async fn list_policy(
 fn validate_input(input: &ListObjectsV2Input, operation: &str) -> S3Result<(i32, bool)> {
     reject_unsupported!(
         operation;
-        fetch_owner => input.fetch_owner == Some(true),
         expected_bucket_owner => input.expected_bucket_owner.is_some(),
         request_payer => input.request_payer.is_some(),
         optional_object_attributes => input
