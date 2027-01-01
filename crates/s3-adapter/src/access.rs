@@ -6,9 +6,10 @@ use s3s::{
     auth::Credentials,
     dto::{
         AbortMultipartUploadInput, CompleteMultipartUploadInput, CopyObjectInput,
-        CreateMultipartUploadInput, DeleteObjectInput, DeleteObjectsInput, GetObjectInput,
-        HeadBucketInput, HeadObjectInput, ListBucketsInput, ListMultipartUploadsInput,
-        ListObjectsInput, ListObjectsV2Input, ListPartsInput, PutObjectInput, UploadPartInput,
+        CreateMultipartUploadInput, DeleteObjectInput, DeleteObjectsInput, GetBucketLocationInput,
+        GetObjectInput, HeadBucketInput, HeadObjectInput, ListBucketsInput,
+        ListMultipartUploadsInput, ListObjectsInput, ListObjectsV2Input, ListPartsInput,
+        PutObjectInput, UploadPartInput,
     },
 };
 
@@ -122,6 +123,13 @@ impl s3s::access::S3Access for S3Access {
 
     async fn check(&self, _cx: &mut S3AccessContext<'_>) -> S3Result<()> {
         Ok(())
+    }
+
+    async fn get_bucket_location(
+        &self,
+        req: &mut S3Request<GetBucketLocationInput>,
+    ) -> S3Result<()> {
+        request::get_bucket_location::get_bucket_location_access(self, req).await
     }
 
     async fn get_object(&self, req: &mut S3Request<GetObjectInput>) -> S3Result<()> {

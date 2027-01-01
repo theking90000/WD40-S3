@@ -63,6 +63,7 @@ s3_handlers! {
     service list_buckets(ListBucketsInput, ListBucketsOutput);
     bucket list_objects_v2(ListObjectsV2Input, ListObjectsV2Output);
     object list_parts(ListPartsInput, ListPartsOutput);
+    bucket get_bucket_location(GetBucketLocationInput, GetBucketLocationOutput);
     object get_object(GetObjectInput, GetObjectOutput);
     bucket head_bucket(HeadBucketInput, HeadBucketOutput);
     object head_object(HeadObjectInput, HeadObjectOutput);
